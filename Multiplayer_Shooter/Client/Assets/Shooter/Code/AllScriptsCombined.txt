@@ -1,0 +1,1076 @@
+// ===== EntryPoint.cs =====
+using CharactersService;
+using Cysharp.Threading.Tasks;
+using InputSystem;
+using Multiplayer;
+using UnityEngine;
+
+namespace Gameplay {
+    public sealed class EntryPoint : MonoBehaviour {
+        [SerializeField] private MultiplayerManager _multiplayerManager;
+        [SerializeField] private CharacterFactory _characterFactory;
+        [Space, SerializeField] private InputController _inputController;
+
+        private CharacterSpawner _characterSpawner;
+        private PositionObserver _playerPositionObserver;
+
+        private async void Start() {
+            MultiplayerServiceInit();
+
+            await CreateCharactersAsync();
+            await PlayerInitAsync();
+        }
+
+        private void MultiplayerServiceInit() {
+            _multiplayerManager.Init();
+        }
+
+        private async UniTask CreateCharactersAsync() {
+
+            while (_multiplayerManager.Room == null) {
+                await UniTask.Yield();
+            }
+
+            _characterSpawner = new CharacterSpawner(_characterFactory, _multiplayerManager.Room);
+        }
+
+        private async UniTask PlayerInitAsync() {
+
+            while (_characterSpawner.CurrentPlayerObject == null) {
+                await UniTask.Yield();
+            }
+
+            var currentPlayerObject = _characterSpawner.CurrentPlayerObject;
+            var inputProvider = new MoveInputProvider(_inputController);
+            currentPlayerObject.SetInputProvider(inputProvider);
+            currentPlayerObject.Init();
+
+            _playerPositionObserver = new PositionObserver(_multiplayerManager, currentPlayerObject.Mover);
+        }
+
+        private void OnDestroy() {
+            _characterSpawner?.Dispose();
+            _playerPositionObserver?.Dispose();
+        }
+    }
+}
+
+
+
+
+// ===== ScriptsCollector.cs =====
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+
+namespace Gameplay {
+    public static class ScriptsCollector {
+
+        [MenuItem("Tools/Export All Scripts Text")]
+        public static void ExportAllScriptsText() {
+            string scriptsFolder = "Assets/Shooter/Code";
+            string outputFile = "Assets/Shooter/Code/AllScriptsCombined.txt";
+
+            if (Directory.Exists(scriptsFolder) == false) {
+                Debug.LogError($"Scripts folder not found: {scriptsFolder}");
+                return;
+            }
+
+            StringBuilder combinedText = new StringBuilder();
+
+            string[] scriptFiles = Directory.GetFiles(scriptsFolder, "*.cs", SearchOption.AllDirectories);
+
+            foreach (string filePath in scriptFiles) {
+                string fileName = Path.GetFileName(filePath);
+                string fileContent = File.ReadAllText(filePath);
+
+                combinedText.AppendLine($"// ===== {fileName} =====");
+                combinedText.AppendLine(fileContent);
+                combinedText.AppendLine("\n\n");
+            }
+
+            File.WriteAllText(outputFile, combinedText.ToString());
+            EditorUtility.RevealInFinder(outputFile);
+
+            Debug.Log($"Successfully exported {scriptFiles.Length} scripts to {outputFile}");
+        }
+    }
+}
+
+
+
+
+// ===== IInputController.cs =====
+using System;
+using UnityEngine;
+
+namespace InputSystem {
+    public interface IInputController {
+        event Action<Vector3> PositionsValueChanged;
+        void Update();
+    }
+}
+
+
+
+
+
+// ===== InputController.cs =====
+using System;
+using UnityEngine;
+
+namespace InputSystem {
+
+    public sealed class InputController : MonoBehaviour, IInputController {
+        public const string HORIZONTAL = "Horizontal";
+        public const string VERTICAL = "Vertical";
+
+        public event Action<Vector3> PositionsValueChanged;
+
+        public bool IsPause { get; private set; }
+
+        public void SetPause(bool status) {
+            IsPause = status;
+        }
+
+        public void Update() {
+
+            if (IsPause == true)
+                return;
+
+            var hInput = Input.GetAxisRaw(HORIZONTAL);
+            var vInput = Input.GetAxisRaw(VERTICAL);
+
+            var currentValue = new Vector3(hInput, 0, vInput);
+            PositionsValueChanged?.Invoke(currentValue);
+        }
+    }
+}
+
+
+
+
+
+// ===== MoveInputProvider.cs =====
+using System;
+using UnityEngine;
+
+namespace InputSystem {
+
+    public sealed class MoveInputProvider : IDisposable {
+        public Vector3 CurrentValue { get; private set; }
+
+        private readonly IInputController _inputController;
+
+        public MoveInputProvider(IInputController inputController) {
+            _inputController = inputController;
+            _inputController.PositionsValueChanged += OnInputValueChanged;
+        }
+
+        private void OnInputValueChanged(Vector3 inputValue) {
+            CurrentValue = inputValue;
+        }
+
+        public void Dispose() {
+            _inputController.PositionsValueChanged -= OnInputValueChanged;
+        }
+    }
+}
+
+
+
+
+
+// ===== MoveParList.cs =====
+namespace Multiplayer {
+
+    public static class MoveParList {
+        public static readonly string PositionX = "pX";
+        public static readonly string PositionY = "pY";
+        public static readonly string PositionZ = "pZ";
+        public static readonly string VelocityX = "vX";
+        public static readonly string VelocityY = "vY";
+        public static readonly string VelocityZ = "vZ";
+    }
+}
+
+
+
+
+// ===== MultiplayerManager.cs =====
+using Colyseus;
+using ColyseusGenerated;
+using System;
+using UnityEngine;
+
+namespace Multiplayer {
+
+    public sealed class MultiplayerManager : ColyseusManager<MultiplayerManager> {
+        private const string ROOM_KEY = "state_handler";
+        public ColyseusRoom<State> Room { get; private set; }
+
+        [SerializeField] private bool _connectFromInit = true;
+
+        public void Init() {
+            Instance.InitializeClient();
+
+            if (_connectFromInit == true)
+                ConnectAsync();
+        }
+
+        public async void ConnectAsync() {
+            
+            try {
+                Room = await Instance.client.JoinOrCreate<State>(ROOM_KEY);
+            }
+            catch (Exception ex) {
+                Debug.LogError($"Failed to join room: {ex.Message}");
+            }
+        }
+
+        public async void DisconnectAsync() {
+            await Room.Leave();
+            Room = null;
+        }
+
+        protected override void OnDestroy() {
+            base.OnDestroy();
+
+            if (Room != null)
+                DisconnectAsync();
+        }
+    }
+}
+
+
+
+
+// ===== Character.cs =====
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace CharactersService {
+
+    public abstract class Character : MonoBehaviour {
+        public bool IsInit { get; protected set; }
+
+        protected List<ICharacterFixedUpdateComponent> FixedUpdateComponents = new();
+        protected List<ICharacterUpdateComponent> UpdateComponents = new();
+        
+        public virtual void Init() {
+            InitComponents();
+
+            IsInit = true;
+        }
+
+        protected abstract void InitComponents();
+
+        protected abstract bool GetUpdateCondition();
+
+        private void FixedUpdate() {
+
+            if (GetUpdateCondition() == false)
+                return;
+
+            foreach (var iComponent in FixedUpdateComponents) {
+                iComponent.Tick();
+            }
+        }
+
+        private void Update() {
+
+            if (GetUpdateCondition() == false)
+                return;
+
+            foreach (var iComponent in UpdateComponents) {
+                iComponent.Tick(Time.deltaTime);
+            }
+        }
+    }
+}
+
+
+
+
+// ===== EnemyCharacter.cs =====
+using System.Collections.Generic;
+using Colyseus.Schema;
+using UnityEngine;
+
+namespace CharactersService {
+
+    public sealed class EnemyCharacter : Character {
+        public IMover Mover { get; private set; }
+
+        [SerializeField] private float _moveSpeed = 2f;
+
+        private PositionSyncHandler _positionSyncHandler;
+        
+        public override void Init() {
+            base.Init();
+
+            Mover.PositionProvider.SetCurrentPosition(transform.position);
+        }
+
+        public void OnChange(List<DataChange> changes) {
+            _positionSyncHandler.SyncPositions(changes);
+        }
+
+        protected override void InitComponents() {
+            InitMover();
+
+            _positionSyncHandler = new PositionSyncHandler(Mover);
+        }
+
+        protected override bool GetUpdateCondition() {
+
+            if (IsInit == false)
+                return false;
+
+            return true;
+        }
+
+        private void InitMover() {
+            NetworkMover networkMover = new NetworkMover();
+            var updateComponent = (ICharacterUpdateComponent)networkMover;
+            UpdateComponents.Add(updateComponent);
+
+            Mover = networkMover;
+            Mover.Init(this);
+        }
+    }
+}
+
+
+
+
+// ===== PlayerCharacter.cs =====
+using InputSystem;
+using UnityEngine;
+
+namespace CharactersService {
+
+    public sealed class PlayerCharacter : Character {
+        public IPlayerMover Mover { get; private set; }
+
+        [SerializeField] private MoverTypes _moverType;
+        [SerializeField] private float _moveSpeed = 2f;
+
+        private MoveInputProvider _moveInputHandler;
+
+        public void SetInputProvider(MoveInputProvider inputHandler) {
+            _moveInputHandler = inputHandler;
+        }
+
+        protected override void InitComponents() {
+            InitMover();
+        }
+
+        protected override bool GetUpdateCondition() {
+
+            if (IsInit == false)
+                return false;
+
+            if (_moveInputHandler.CurrentValue == Vector3.zero)
+                return false;
+
+            return true;
+        }
+
+        private void InitMover() {
+
+            switch (_moverType) {
+                case MoverTypes.RigidBody:
+                    RigidbodyMover rigidbodyMover = new RigidbodyMover(_moveInputHandler, _moveSpeed);
+                    Mover = rigidbodyMover;
+                    
+                    var fixedUpdateComponent = (ICharacterFixedUpdateComponent)Mover;
+                    FixedUpdateComponents.Add(fixedUpdateComponent);
+
+                    break;
+                case MoverTypes.Transform:
+                    TransformMover transformMover = new TransformMover(_moveInputHandler, _moveSpeed);
+                    Mover = transformMover;
+
+                    var updateComponent = (ICharacterUpdateComponent)Mover;
+                    UpdateComponents.Add(updateComponent);
+
+                    break;
+                default:
+                    break;
+            }
+
+            Mover.Init(this);
+        }
+    }
+}
+
+
+
+
+// ===== CharacterFactory.cs =====
+using UnityEngine;
+
+namespace CharactersService {
+
+    [CreateAssetMenu(
+        fileName = nameof(CharacterFactory),
+        menuName = "Factories/" + nameof(CharacterFactory)
+    )]
+    public sealed class CharacterFactory : ScriptableObject {
+        [SerializeField] private CharacterSpawnerConfig _config;
+
+        public bool TryGetPlayer(out PlayerCharacter player) {
+
+            if (_config.PlayerPrefab == null) {
+                player = null;
+                return false;
+            }
+
+            player = Instantiate(_config.PlayerPrefab);
+            return true;
+        }
+
+        public bool TryGetEnemy(out EnemyCharacter enemy) {
+
+            if (_config.PlayerPrefab == null) {
+                enemy = null;
+                return false;
+            }
+
+            enemy = Instantiate(_config.EnemyPrefab);
+            return true;
+        }
+    }
+}
+
+
+
+// ===== CharacterSpawner.cs =====
+using Colyseus;
+using ColyseusGenerated;
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using Object = UnityEngine.Object;
+
+namespace CharactersService {
+
+    public sealed class CharacterSpawner : IDisposable {
+        public PlayerCharacter CurrentPlayerObject { get; private set; }
+
+        private readonly CharacterFactory _factory;
+        private readonly ColyseusRoom<State> _room;
+
+        private Dictionary<Player, Character> _characters = new();
+
+        public CharacterSpawner(CharacterFactory factory, ColyseusRoom<State> room) {
+            _factory = factory;
+
+            _room = room;
+            _room.OnStateChange += OnChange;
+        }
+
+        private void OnChange(State state, bool isFirstState) {
+
+            if (isFirstState == false)
+                return;
+
+            state.players.ForEach((key, player) => {
+
+                if (key == _room.SessionId) {
+                    CreatePlayer(player);
+                    return;
+                }
+                
+                CreateEnemy(key, player);
+            });
+
+            _room.State.players.OnAdd += CreateEnemy;
+            _room.State.players.OnRemove += RemoveEnemy;
+        }
+
+        private void CreatePlayer(Player player) {
+
+            if (_factory.TryGetPlayer(out var playerObject) == false)
+                throw new ArgumentException("Invalid CharacterSpawner Configs!");
+
+            _characters.Add(player, playerObject);
+
+            CurrentPlayerObject = playerObject;
+            SyncCharacterPosition(player, CurrentPlayerObject);
+        }
+
+        private void CreateEnemy(string key, Player player) {
+            
+            if (_factory.TryGetEnemy(out var enemyObject) == false)
+                throw new ArgumentException("Invalid CharacterSpawner Configs!");
+
+            _characters.Add(player, enemyObject);
+
+            SyncCharacterPosition(player, enemyObject);
+            enemyObject.Init();
+
+            player.OnChange += enemyObject.OnChange;
+        }
+
+        private void RemoveEnemy(string key, Player player) {
+
+            if (_characters.TryGetValue(player, out Character enemy) == false)
+                return;
+
+            var enemyObject = (EnemyCharacter)enemy;
+            player.OnChange -= enemyObject.OnChange;
+
+            Object.Destroy(enemyObject.gameObject);
+        }
+
+        private void SyncCharacterPosition(Player player, Character character) {
+            var spawnPosition = new Vector3(player.pX, player.pY, player.pZ);
+            character.transform.position = spawnPosition;
+        }
+
+        public void Dispose() {
+            _room.OnStateChange -= OnChange;
+        }
+    }
+}
+
+
+
+// ===== CharacterSpawnerConfig.cs =====
+using System;
+using UnityEngine;
+
+namespace CharactersService {
+
+    [Serializable]
+    public sealed class CharacterSpawnerConfig {
+        [field: SerializeField] public PlayerCharacter PlayerPrefab { get; private set; }
+        [field: SerializeField] public EnemyCharacter EnemyPrefab { get; private set; }
+    }
+}
+
+
+
+// ===== Player.cs =====
+// 
+// THIS FILE HAS BEEN GENERATED AUTOMATICALLY
+// DO NOT CHANGE IT MANUALLY UNLESS YOU KNOW WHAT YOU'RE DOING
+// 
+// GENERATED USING @colyseus/schema 1.0.46
+// 
+
+using Colyseus.Schema;
+
+namespace ColyseusGenerated {
+
+	public partial class Player : Schema {
+		[Type(0, "number")]
+		public float pX = default(float);
+
+		[Type(1, "number")]
+		public float pY = default(float);
+
+		[Type(2, "number")]
+		public float pZ = default(float);
+
+		[Type(3, "number")]
+		public float vX = default(float);
+
+		[Type(4, "number")]
+		public float vY = default(float);
+
+		[Type(5, "number")]
+		public float vZ = default(float);
+	}
+}
+
+
+
+
+
+// ===== State.cs =====
+// 
+// THIS FILE HAS BEEN GENERATED AUTOMATICALLY
+// DO NOT CHANGE IT MANUALLY UNLESS YOU KNOW WHAT YOU'RE DOING
+// 
+// GENERATED USING @colyseus/schema 1.0.46
+// 
+
+using Colyseus.Schema;
+
+namespace ColyseusGenerated {
+
+	public partial class State : Schema {
+
+		[Type(0, "map", typeof(MapSchema<Player>))]
+		public MapSchema<Player> players = new MapSchema<Player>();
+	}
+}
+
+
+
+
+
+// ===== PlayerStateObserver.cs =====
+using System;
+using System.Collections.Generic;
+
+namespace Multiplayer {
+
+    public abstract class PlayerStateObserver : IDisposable {
+        protected readonly MultiplayerManager _manager;
+
+        public PlayerStateObserver(MultiplayerManager manager) {
+            _manager = manager;
+        }
+
+        protected void CreateMessage(string key, Dictionary<string, object> value) =>
+            _manager.Room.Send(key, value);
+
+        public virtual void Dispose() { }
+    }
+}
+
+
+
+
+// ===== PositionObserver.cs =====
+using CharactersService;
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Multiplayer {
+
+    public sealed class PositionObserver : PlayerStateObserver {
+        private const string MESSAGE_KEY = "move";
+
+        private readonly IPlayerMover _mover;
+        private Dictionary<string, object> _positionData = new();
+
+        public PositionObserver(MultiplayerManager manager, IPlayerMover mover) : base(manager) {
+            _mover = mover;
+            _mover.StateChanged += OnStateChanged;
+        }
+
+        private void OnStateChanged() {
+
+            if (_mover.TryGetInfo(out Vector3 position, out Vector3 velocity) == false)
+                throw new ArgumentNullException($"Invalid Position Info!");
+
+            _positionData = new Dictionary<string, object>() {
+                {MoveParList.PositionX, position.x },
+                {MoveParList.PositionY, position.y },
+                {MoveParList.PositionZ, position.z },
+                {MoveParList.VelocityX, velocity.x },
+                {MoveParList.VelocityY, velocity.y },
+                {MoveParList.VelocityZ, velocity.z },
+            };
+
+            CreateMessage(MESSAGE_KEY, _positionData);
+
+            Debug.Log($"[{string.Format("{0:f}", _positionData[MoveParList.PositionX])} : " +
+                      $"{string.Format("{0:f}", _positionData[MoveParList.PositionY])} : " +
+                      $"{string.Format("{0:f}", _positionData[MoveParList.PositionZ])} ]");
+
+            _positionData.Clear();
+        }
+
+        public override void Dispose() {
+            base.Dispose();
+
+            _mover.StateChanged -= OnStateChanged;
+        }
+    }
+}
+
+
+
+
+// ===== PositionSyncHandler.cs =====
+using Colyseus.Schema;
+using Multiplayer;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using UnityEngine;
+
+namespace CharactersService {
+
+    public sealed class PositionSyncHandler : IDisposable {
+        public const int INTERVALS_COUNT = 5;
+
+        private readonly IMover _mover;
+        private float _lastReceiveTime = 0f;
+        private Queue<float> _receiveTimeIntervals = new Queue<float>();
+        private float AverageInterval => _receiveTimeIntervals.Average();
+
+        public PositionSyncHandler(IMover mover) {
+            _mover = mover;
+        }
+
+        public void SyncPositions(List<DataChange> changes) {
+            SaveReceiveTime();
+
+            Vector3 newPosition = _mover.PositionProvider.CurrentPosition;
+            Vector3 newVelocity = _mover.PositionProvider.Velocity;
+
+            foreach (var dataChange in changes) {
+
+                switch (dataChange.Field) {
+                    case string p when p == MoveParList.PositionX:
+                        newPosition.x = (float)dataChange.Value;
+                        break;
+                    case string p when p == MoveParList.PositionY:
+                        newPosition.y = (float)dataChange.Value;
+                        break;
+                    case string p when p == MoveParList.PositionZ:
+                        newPosition.z = (float)dataChange.Value;
+                        break;
+                    case string v when v == MoveParList.VelocityX:
+                        newVelocity.x = (float)dataChange.Value;
+                        break;
+                    case string v when v == MoveParList.VelocityY:
+                        newVelocity.y = (float)dataChange.Value;
+                        break;
+                    case string v when v == MoveParList.VelocityZ:
+                        newVelocity.z = (float)dataChange.Value;
+                        break;
+                }
+            }
+
+            _mover.SetInfo(newPosition, newVelocity, AverageInterval);
+        }
+
+        private void SaveReceiveTime() {
+            float interval = Time.time - _lastReceiveTime;
+            _lastReceiveTime = Time.time;
+
+            _receiveTimeIntervals.Enqueue(interval);
+
+            if (_receiveTimeIntervals.Count > INTERVALS_COUNT)
+                _receiveTimeIntervals.Dequeue();
+        }
+
+        public void Dispose() {
+            _receiveTimeIntervals.Clear();
+            _lastReceiveTime = 0;
+        }
+    }
+}
+
+
+
+
+
+// ===== ICharacterComponent.cs =====
+namespace CharactersService {
+    public interface ICharacterComponent {
+        void Init(Character character);
+    }
+}
+
+
+
+
+// ===== ICharacterFixedUpdateComponent.cs =====
+
+namespace CharactersService {
+    public interface ICharacterFixedUpdateComponent : ICharacterComponent {
+        void Tick();
+    }
+}
+
+
+
+
+// ===== ICharacterUpdateComponent.cs =====
+
+namespace CharactersService {
+    public interface ICharacterUpdateComponent : ICharacterComponent {
+        void Tick(float deltaTime);
+    }
+}
+
+
+
+
+// ===== BaseMover.cs =====
+using UnityEngine;
+
+namespace CharactersService {
+
+    public abstract class Mover : IMover {
+        public IPositionProvider PositionProvider { get; private set; }
+
+        protected Transform CharacterTransform;
+
+        public virtual void Init(Character character) {
+            CharacterTransform = character.transform;
+            PositionProvider = new PositionProvider();
+        }
+
+        public virtual void SetInfo(Vector3 position, Vector3 velocity, float averageInterval = 0f) {
+            PositionProvider.SetCurrentPosition(CharacterTransform.position);
+            PositionProvider.SetTargetPosition(position);
+            PositionProvider.SetVelocity(velocity);
+
+            if (averageInterval > 0)
+                PositionProvider.SetAverageInterval(averageInterval);
+        }
+
+        public bool TryGetInfo(out Vector3 position, out Vector3 velocity) {
+
+            if (CharacterTransform == null) {
+                position = Vector3.zero;
+                velocity = Vector3.zero;
+                return false;
+            }
+
+            position = PositionProvider.CurrentPosition;
+            velocity = PositionProvider.Velocity;
+            return true;
+        }
+    }
+}
+
+
+
+
+
+// ===== IMover.cs =====
+using UnityEngine;
+
+namespace CharactersService {
+
+    public interface IMover {
+        IPositionProvider PositionProvider { get; }
+        void Init(Character character);
+        void SetInfo(Vector3 position, Vector3 velocity, float averageInterval);
+        bool TryGetInfo(out Vector3 position, out Vector3 velocity);
+    }
+}
+
+
+
+
+
+// ===== NetworkMover.cs =====
+using DG.Tweening;
+using UnityEngine;
+
+namespace CharactersService {
+
+    public sealed class NetworkMover : Mover, ICharacterUpdateComponent {
+
+        public void Tick(float deltaTime) {
+
+            if (PositionProvider.Velocity.magnitude <= 0.1f) {
+                CharacterTransform.position = PositionProvider.CurrentPosition;
+                return;
+            }
+
+            float maxDistance = PositionProvider.Velocity.magnitude * deltaTime;
+            
+            //LerpMove(maxDistance);
+            TowardsMove(maxDistance);
+            //TweenMove(maxDistance);
+        }
+
+        private void LerpMove(float maxDistance) {
+
+            CharacterTransform.position = Vector3.Lerp(
+                CharacterTransform.position,
+                PositionProvider.TargetPosition,
+                maxDistance
+            );
+        }
+
+        private void TowardsMove(float maxDistance) {
+            
+            CharacterTransform.position = Vector3.MoveTowards(
+                CharacterTransform.position,
+                PositionProvider.TargetPosition,
+                maxDistance
+            );
+        }
+
+        private void TweenMove(float maxDistance) {
+
+            CharacterTransform.DOMove(PositionProvider.TargetPosition, PositionProvider.AverageInterval)
+                              .SetEase(Ease.Linear);
+        }
+    }
+}
+
+
+
+
+
+// ===== IPositionProvider.cs =====
+using UnityEngine;
+
+namespace CharactersService {
+
+    public interface IPositionProvider {
+        Vector3 CurrentPosition { get; }
+        Vector3 TargetPosition { get; }
+        Vector3 Velocity { get; }
+        float AverageInterval { get; }
+
+        void SetCurrentPosition(Vector3 position);
+        void SetTargetPosition(Vector3 position);
+        void SetVelocity(Vector3 velocity);
+        void SetAverageInterval(float averageInterval);
+    }
+}
+
+
+
+
+// ===== PositionProvider.cs =====
+using UnityEngine;
+
+namespace CharactersService {
+    public sealed class PositionProvider : IPositionProvider {
+        public Vector3 CurrentPosition { get; private set; }
+        public Vector3 TargetPosition { get; private set; }
+        public Vector3 Velocity { get; private set; }
+        public float AverageInterval { get; private set; }
+
+        public void SetCurrentPosition(Vector3 position) {
+            CurrentPosition = position;
+        }
+
+        public void SetTargetPosition(Vector3 position) {
+            TargetPosition = position;
+        }
+
+        public void SetVelocity(Vector3 velocity) {
+            Velocity = velocity;
+        }
+
+        public void SetAverageInterval(float averageInterval) {
+            AverageInterval = averageInterval;
+        }
+    }
+}
+
+
+
+
+// ===== IPlayerMover.cs =====
+using System;
+
+namespace CharactersService {
+    public interface IPlayerMover : IMover {
+        event Action StateChanged;
+    }
+}
+
+
+
+
+
+// ===== MoverTypes.cs =====
+namespace CharactersService {
+    public enum MoverTypes {
+        RigidBody,
+        Transform
+    }
+}
+
+
+
+
+
+// ===== PlayerMover.cs =====
+using InputSystem;
+using System;
+using UnityEngine;
+
+namespace CharactersService {
+    public abstract class PlayerMover : Mover, IPlayerMover {
+        public event Action StateChanged;
+
+        protected readonly MoveInputProvider InputProvider;
+        protected readonly float MoveSpeed = 2f;
+
+        public PlayerMover(MoveInputProvider inputProvider, float moveSpeed) {
+            InputProvider = inputProvider;
+            MoveSpeed = moveSpeed;
+        }
+
+        public override void SetInfo(Vector3 position, Vector3 velocity, float averageInterval = 0f) {
+            base.SetInfo(position, velocity);
+            
+            StateChanged?.Invoke();
+        }
+    }
+}
+
+
+
+
+
+// ===== RigidbodyMover.cs =====
+using InputSystem;
+using UnityEngine;
+
+namespace CharactersService {
+
+    public sealed class RigidbodyMover : PlayerMover, ICharacterFixedUpdateComponent {
+        private Rigidbody _rigidbody;
+
+        public RigidbodyMover(MoveInputProvider inputProvider, float moveSpeed) : base(inputProvider, moveSpeed) { }
+
+        public override void Init(Character character) {
+            base.Init(character);
+
+            _rigidbody = character.GetComponent<Rigidbody>();
+        }
+
+        public void Tick() {
+
+            if (InputProvider.CurrentValue == Vector3.zero)
+                return;
+
+            var verticalOffset = CharacterTransform.forward * InputProvider.CurrentValue.z;
+            var horizontalOffset = CharacterTransform.right * InputProvider.CurrentValue.x;
+
+            Vector3 velocity = (verticalOffset + horizontalOffset).normalized * MoveSpeed;
+            _rigidbody.linearVelocity = velocity;
+
+            SetInfo(_rigidbody.position, _rigidbody.linearVelocity);
+        }
+    }
+}
+
+
+
+
+
+// ===== TransformMover.cs =====
+using InputSystem;
+
+namespace CharactersService {
+
+    public sealed class TransformMover : PlayerMover, ICharacterUpdateComponent {
+        public TransformMover(MoveInputProvider inputProvider, float moveSpeed) : base(inputProvider, moveSpeed) { }
+
+        public void Tick(float deltaTime) {
+            var velocity = InputProvider.CurrentValue * (MoveSpeed * deltaTime);
+            CharacterTransform.position += velocity;
+
+            SetInfo(CharacterTransform.position, velocity);
+        }
+    }
+}
+
+
+
+
+
